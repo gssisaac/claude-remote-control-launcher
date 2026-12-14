@@ -1,0 +1,474 @@
+// RC Launcher — keeps `claude rc` running in a background pty for every checked project folder.
+import SwiftUI
+import AppKit
+import Darwin
+import ServiceManagement
+
+// MARK: - Process utilities
+
+enum ProcTools {
+    /// Current working directory of a process.
+    static func cwd(of pid: pid_t) -> String? {
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        return withUnsafePointer(to: &info.pvi_cdir.vip_path) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+        }
+    }
+
+    /// Running `claude rc` / `claude remote-control` processes (and wrappers) whose cwd is folder.
+    static func rcPids(in folder: String) -> [pid_t] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-f", "claude (rc|remote-control)( |$)"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return [] }
+        p.waitUntilExit()
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let me = getpid()
+        let target = (folder as NSString).standardizingPath
+        return text.split(separator: "\n").compactMap { pid_t($0) }.filter { pid in
+            pid != me && cwd(of: pid).map { ($0 as NSString).standardizingPath == target } == true
+        }
+    }
+
+    /// SIGTERM, then SIGKILL whatever is still alive after 1.5s.
+    static func kill(_ pids: [pid_t]) {
+        guard !pids.isEmpty else { return }
+        pids.forEach { Darwin.kill($0, SIGTERM) }
+        let deadline = Date().addingTimeInterval(1.5)
+        while Date() < deadline, pids.contains(where: { Darwin.kill($0, 0) == 0 }) { usleep(100_000) }
+        pids.filter { Darwin.kill($0, 0) == 0 }.forEach { Darwin.kill($0, SIGKILL) }
+    }
+}
+
+// MARK: - Runner (one claude rc per project)
+
+final class Runner: ObservableObject {
+    enum State: Equatable { case stopped, starting, running, restarting(Int) }
+
+    let folder: String
+    @Published private(set) var state: State = .stopped
+    @Published private(set) var sessionURL: URL?
+    @Published private(set) var lastLine: String = ""
+    @Published private(set) var needsTrust = false
+
+    private var process: Process?
+    private var stdinPipe: Pipe?
+    private var wanted = false
+    private var failures = 0
+    private var buffer = ""
+    private let logURL: URL
+
+    init(folder: String) {
+        self.folder = folder
+        let logs = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/RCLauncher", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        logURL = logs.appendingPathComponent((folder as NSString).lastPathComponent + ".log")
+    }
+
+    var name: String { (folder as NSString).lastPathComponent }
+    var logPath: URL { logURL }
+
+    func start() {
+        wanted = true
+        guard process == nil else { return }
+        state = .starting
+        DispatchQueue.global().async { [self] in
+            // Kill any rc already running in this folder, then start fresh.
+            ProcTools.kill(ProcTools.rcPids(in: folder))
+            DispatchQueue.main.async { self.spawn() }
+        }
+    }
+
+    func stop() {
+        wanted = false
+        let p = process
+        process = nil
+        state = .stopped
+        sessionURL = nil
+        DispatchQueue.global().async { [folder] in
+            if let p, p.isRunning { ProcTools.kill([p.processIdentifier]) }
+            ProcTools.kill(ProcTools.rcPids(in: folder))
+        }
+    }
+
+    /// Synchronous cleanup on app quit.
+    func stopNow() {
+        wanted = false
+        if let p = process, p.isRunning { ProcTools.kill([p.processIdentifier]) }
+        ProcTools.kill(ProcTools.rcPids(in: folder))
+        process = nil
+    }
+
+    /// User-approved answer to the folder trust prompt ([y/N]).
+    func approveTrust() {
+        stdinPipe?.fileHandleForWriting.write("y\r".data(using: .utf8)!)
+        needsTrust = false
+    }
+
+    func restart() {
+        stop()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.start() }
+    }
+
+    private func spawn() {
+        guard wanted, process == nil else { return }
+        let p = Process()
+        // `script` gives claude a pty so its interactive UI works; a login shell provides PATH.
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+        p.arguments = ["-q", "/dev/null", "/bin/zsh", "-lc", "stty cols 200 rows 50; exec claude rc"]
+        p.currentDirectoryURL = URL(fileURLWithPath: folder)
+        var env = ProcessInfo.processInfo.environment
+        env["TERM"] = "xterm-256color"
+        p.environment = env
+        let input = Pipe(), output = Pipe()
+        p.standardInput = input   // kept open, never written (avoids EOF)
+        p.standardOutput = output
+        p.standardError = output
+        stdinPipe = input
+
+        appendLog("\n===== start \(Date()) =====\n")
+        output.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            guard !data.isEmpty else { h.readabilityHandler = nil; return }
+            let text = String(decoding: data, as: UTF8.self)
+            DispatchQueue.main.async { self?.consume(text) }
+        }
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async { self?.exited(proc) }
+        }
+        do {
+            try p.run()
+            process = p
+            state = .running
+        } catch {
+            appendLog("spawn failed: \(error)\n")
+            scheduleRestart()
+        }
+    }
+
+    private func exited(_ proc: Process) {
+        guard proc === process else { return }
+        process = nil
+        sessionURL = nil
+        appendLog("\n===== exited status \(proc.terminationStatus) \(Date()) =====\n")
+        if wanted { scheduleRestart() } else { state = .stopped }
+    }
+
+    private func scheduleRestart() {
+        failures += 1
+        let delay = min(60, 3 * failures)
+        state = .restarting(delay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self] in
+            guard let self, self.wanted, self.process == nil else { return }
+            self.spawn()
+        }
+    }
+
+    private func consume(_ text: String) {
+        appendLog(text)
+        let clean = Self.stripANSI(text)
+        buffer = String((buffer + clean).suffix(20_000))
+        if let url = Self.lastURL(in: buffer) {
+            if sessionURL != url { failures = 0 }
+            sessionURL = url
+        }
+        needsTrust = buffer.suffix(300).contains("[y/N]") && Self.lastURL(in: String(buffer.suffix(300))) == nil
+        if let line = clean.split(whereSeparator: \.isNewline)
+            .map({ $0.trimmingCharacters(in: .whitespaces) })
+            .last(where: { !$0.isEmpty }) {
+            lastLine = String(line.prefix(120))
+        }
+    }
+
+    private func appendLog(_ s: String) {
+        guard let data = s.data(using: .utf8) else { return }
+        if let h = try? FileHandle(forWritingTo: logURL) {
+            h.seekToEndOfFile(); h.write(data); try? h.close()
+        } else {
+            try? data.write(to: logURL)
+        }
+    }
+
+    static func stripANSI(_ s: String) -> String {
+        s.replacingOccurrences(of: "\u{1B}\\[[0-?]*[ -/]*[@-~]|\u{1B}\\][^\u{07}\u{1B}]*(\u{07}|\u{1B}\\\\)|\u{1B}[()][A-Z0-9]|\u{1B}[=>]",
+                               with: "", options: .regularExpression)
+    }
+
+    static func lastURL(in s: String) -> URL? {
+        guard let re = try? NSRegularExpression(pattern: "https://claude\\.ai/code[^\\s\"'<>]*") else { return nil }
+        let ns = s as NSString
+        guard let m = re.matches(in: s, range: NSRange(location: 0, length: ns.length)).last else { return nil }
+        return URL(string: ns.substring(with: m.range))
+    }
+}
+
+// MARK: - Manager (settings + folder list)
+
+final class Manager: ObservableObject {
+    static let shared = Manager()
+
+    @Published var root: String
+    @Published private(set) var folders: [String] = []
+    @Published private(set) var checked: Set<String>
+    private(set) var runners: [String: Runner] = [:]
+    private let defaults = UserDefaults.standard
+
+    private init() {
+        let defaultRoot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Projects").path
+        // v2: default root is ~/Projects (replaces the stored value once).
+        if defaults.integer(forKey: "rootVersion") < 2 {
+            defaults.set(defaultRoot, forKey: "root"); defaults.set(2, forKey: "rootVersion")
+        }
+        root = defaults.string(forKey: "root") ?? defaultRoot
+        checked = Set(defaults.stringArray(forKey: "checked") ?? [])
+        refresh()
+        if defaults.stringArray(forKey: "checked") == nil {
+            // First-run default: the 6 most recently modified projects in pilots (last 7 days).
+            let pilots = (root as NSString).appendingPathComponent("pilots")
+            checked = Set(Self.recent(in: pilots, limit: 6, days: 7))
+            save()
+        }
+    }
+
+    func runner(_ folder: String) -> Runner {
+        if let r = runners[folder] { return r }
+        let r = Runner(folder: folder)
+        runners[folder] = r
+        return r
+    }
+
+    private var childCache: [String: [String]] = [:]
+
+    /// Expandable subfolders. Projects themselves (git repo / package) are not expanded.
+    func children(of folder: String) -> [String] {
+        if let c = childCache[folder] { return c }
+        let fm = FileManager.default
+        let isProject = [".git", "package.json", "Package.swift"].contains {
+            fm.fileExists(atPath: (folder as NSString).appendingPathComponent($0))
+        }
+        let c = isProject ? [] : Self.subfolders(of: folder)
+            .filter { !$0.hasSuffix("/node_modules") }
+            .sorted { Self.mtime($0) > Self.mtime($1) }
+        childCache[folder] = c
+        return c
+    }
+
+    /// Checked folders outside the current root.
+    var outsideChecked: [String] { checked.filter { !$0.hasPrefix(root + "/") }.sorted() }
+
+    func refresh() {
+        childCache = [:]
+        objectWillChange.send()
+        folders = Self.subfolders(of: root)
+            .sorted { Self.mtime($0) > Self.mtime($1) }
+    }
+
+    func startAll() { checked.sorted().forEach { runner($0).start() } }
+
+    func setChecked(_ folder: String, _ on: Bool) {
+        if on { checked.insert(folder); runner(folder).start() }
+        else { checked.remove(folder); runner(folder).stop() }
+        save()
+    }
+
+    func chooseRoot() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.directoryURL = URL(fileURLWithPath: root)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        root = url.path
+        defaults.set(root, forKey: "root")
+        refresh()
+    }
+
+    func shutdown() { runners.values.forEach { $0.stopNow() } }
+
+    private func save() { defaults.set(Array(checked).sorted(), forKey: "checked") }
+
+    static func subfolders(of root: String) -> [String] {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+        return names.compactMap { n in
+            guard !n.hasPrefix("."), !n.hasPrefix("_"), !n.hasSuffix(".worktrees") else { return nil }
+            let path = (root as NSString).appendingPathComponent(n)
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue ? path : nil
+        }
+    }
+
+    static func mtime(_ path: String) -> Date {
+        (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date) ?? .distantPast
+    }
+
+    static func recent(in root: String, limit: Int, days: Double) -> [String] {
+        let cutoff = Date().addingTimeInterval(-days * 86_400)
+        return subfolders(of: root).filter { mtime($0) > cutoff && !$0.hasSuffix("/rclauncher") }
+            .sorted { mtime($0) > mtime($1) }.prefix(limit).map { $0 }
+    }
+}
+
+// MARK: - UI
+
+struct RowView: View {
+    let folder: String
+    @ObservedObject var runner: Runner
+    @ObservedObject var manager = Manager.shared
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Toggle("", isOn: Binding(get: { manager.checked.contains(folder) },
+                                     set: { manager.setChecked(folder, $0) }))
+                .labelsHidden()
+            Circle().fill(color).frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(runner.name).font(.system(size: 13, weight: .medium))
+                if manager.checked.contains(folder) {
+                    Text(statusText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer()
+            if runner.needsTrust {
+                Button("Trust & Start") { runner.approveTrust() }.controlSize(.small)
+                    .help("Approve Claude Code trusting this folder (answers y)")
+            }
+            if let url = runner.sessionURL {
+                Button("Open") { NSWorkspace.shared.open(url) }.controlSize(.small)
+            }
+            if manager.checked.contains(folder) {
+                Button { runner.restart() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless).help("Restart")
+                Button { NSWorkspace.shared.open(runner.logPath) } label: { Image(systemName: "doc.text") }
+                    .buttonStyle(.borderless).help("Log")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var color: Color {
+        switch runner.state {
+        case .running: return runner.needsTrust ? .red : (runner.sessionURL == nil ? .yellow : .green)
+        case .starting, .restarting: return .orange
+        case .stopped: return .gray.opacity(0.4)
+        }
+    }
+
+    private var statusText: String {
+        switch runner.state {
+        case .stopped: return "Stopped"
+        case .starting: return "Starting…"
+        case .restarting(let s): return "Exited — restarting in \(s)s"
+        case .running: if runner.needsTrust { return "Folder trust approval needed" }
+            return runner.sessionURL?.absoluteString ?? (runner.lastLine.isEmpty ? "Running" : runner.lastLine)
+        }
+    }
+}
+
+struct TreeRow: View {
+    let folder: String
+    let depth: Int
+    var expandable = true
+    @ObservedObject var manager = Manager.shared
+    @State private var expanded: Bool
+
+    init(folder: String, depth: Int, expandable: Bool = true) {
+        self.folder = folder; self.depth = depth; self.expandable = expandable
+        // Folders containing a checked folder start expanded.
+        _expanded = State(initialValue: Manager.shared.checked.contains { $0.hasPrefix(folder + "/") })
+    }
+
+    var body: some View {
+        let kids = expandable ? manager.children(of: folder) : []
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                if kids.isEmpty {
+                    Color.clear.frame(width: 14)
+                } else {
+                    Button { expanded.toggle() } label: {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold)).frame(width: 14)
+                    }.buttonStyle(.borderless)
+                }
+                RowView(folder: folder, runner: manager.runner(folder))
+            }
+            .padding(.leading, CGFloat(depth) * 18)
+            .padding(.vertical, 2)
+            if expanded {
+                ForEach(kids, id: \.self) { TreeRow(folder: $0, depth: depth + 1) }
+            }
+        }
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var manager = Manager.shared
+    @State private var loginItem = SMAppService.mainApp.status == .enabled
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "folder")
+                Text(manager.root).font(.system(size: 12)).lineLimit(1).truncationMode(.head)
+                Spacer()
+                Button("Change…") { manager.chooseRoot() }
+                Button { manager.refresh() } label: { Image(systemName: "arrow.clockwise") }
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if !manager.outsideChecked.isEmpty {
+                        Text("Checked folders outside root").font(.system(size: 11)).foregroundStyle(.secondary).padding(.vertical, 4)
+                        ForEach(manager.outsideChecked, id: \.self) { f in
+                            TreeRow(folder: f, depth: 0, expandable: false)
+                        }
+                        Divider().padding(.vertical, 4)
+                    }
+                    ForEach(manager.folders, id: \.self) { f in TreeRow(folder: f, depth: 0) }
+                }
+                .padding(.horizontal, 6)
+            }
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            HStack {
+                Text("\(manager.checked.count) folders running").font(.system(size: 11)).foregroundStyle(.secondary)
+                Spacer()
+                Toggle("Launch at login", isOn: $loginItem)
+                    .toggleStyle(.checkbox).font(.system(size: 11))
+                    .onChange(of: loginItem) { _, on in
+                        do { on ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister() }
+                        catch { loginItem = SMAppService.mainApp.status == .enabled }
+                    }
+            }
+        }
+        .padding(12)
+        .frame(minWidth: 520, minHeight: 420)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ n: Notification) { Manager.shared.startAll() }
+    func applicationWillTerminate(_ n: Notification) { Manager.shared.shutdown() }
+    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { false }
+}
+
+@main
+struct RCLauncherApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Scene {
+        Window("RC Launcher", id: "main") { ContentView() }
+            .defaultSize(width: 560, height: 520)
+        MenuBarExtra("RC", systemImage: "antenna.radiowaves.left.and.right") {
+            Button("Open Window") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
+            Divider()
+            Button("Quit (stops all rc)") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        }
+    }
+}
