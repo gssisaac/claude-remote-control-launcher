@@ -121,7 +121,7 @@ final class Runner: ObservableObject {
         let p = Process()
         // `script` gives claude a pty so its interactive UI works; a login shell provides PATH.
         p.executableURL = URL(fileURLWithPath: "/usr/bin/script")
-        p.arguments = ["-q", "/dev/null", "/bin/zsh", "-lc", "stty cols 200 rows 50; exec claude rc"]
+        p.arguments = ["-q", "/dev/null", "/bin/zsh", "-lc", "stty cols 200 rows 50; exec claude rc --spawn=same-dir"]
         p.currentDirectoryURL = URL(fileURLWithPath: folder)
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
