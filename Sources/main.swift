@@ -1,8 +1,15 @@
-// RC Launcher — keeps `claude rc` running in a background pty for every checked project folder.
+// Claude Remote Control Launcher — keeps `claude rc` running in a background pty for every checked project folder.
 import SwiftUI
 import AppKit
 import Darwin
 import ServiceManagement
+
+/// Demo mode (for screenshots/videos): RCL_DEMO_ROOT=<folder> simulates sessions, spawns nothing.
+enum Demo {
+    static let root = ProcessInfo.processInfo.environment["RCL_DEMO_ROOT"]
+    static var on: Bool { root != nil }
+    static let trustFolders: Set<String> = ["acme-api"]
+}
 
 // MARK: - Process utilities
 
@@ -76,6 +83,7 @@ final class Runner: ObservableObject {
 
     func start() {
         wanted = true
+        if Demo.on { demoStart(); return }
         guard process == nil else { return }
         state = .starting
         DispatchQueue.global().async { [self] in
@@ -87,6 +95,7 @@ final class Runner: ObservableObject {
 
     func stop() {
         wanted = false
+        if Demo.on { state = .stopped; sessionURL = nil; needsTrust = false; return }
         let p = process
         process = nil
         state = .stopped
@@ -100,6 +109,7 @@ final class Runner: ObservableObject {
     /// Synchronous cleanup on app quit.
     func stopNow() {
         wanted = false
+        if Demo.on { return }
         if let p = process, p.isRunning { ProcTools.kill([p.processIdentifier]) }
         ProcTools.kill(ProcTools.rcPids(in: folder))
         process = nil
@@ -107,8 +117,30 @@ final class Runner: ObservableObject {
 
     /// User-approved answer to the folder trust prompt ([y/N]).
     func approveTrust() {
+        if Demo.on {
+            needsTrust = false; lastLine = "Connecting to claude.ai…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.demoConnect() }
+            return
+        }
         stdinPipe?.fileHandleForWriting.write("y\r".data(using: .utf8)!)
         needsTrust = false
+    }
+
+    private func demoStart() {
+        state = .starting
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in
+            guard wanted else { return }
+            state = .running
+            lastLine = "Connecting to claude.ai…"
+            if Demo.trustFolders.contains(name) { needsTrust = true }
+            else { DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.demoConnect() } }
+        }
+    }
+
+    private func demoConnect() {
+        guard wanted else { return }
+        let id = String((0..<22).map { _ in "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789".randomElement()! })
+        sessionURL = URL(string: "https://claude.ai/code?environment=env_01\(id)")
     }
 
     func restart() {
@@ -217,19 +249,22 @@ final class Manager: ObservableObject {
     @Published private(set) var folders: [String] = []
     @Published private(set) var checked: Set<String>
     private(set) var runners: [String: Runner] = [:]
-    private let defaults = UserDefaults.standard
+    private let defaults = Demo.on ? UserDefaults(suiteName: "rclauncher.demo")! : UserDefaults.standard
+
+    /// Root shown in the UI, with the home folder abbreviated.
+    var displayRoot: String { Demo.on ? "~/Projects" : (root as NSString).abbreviatingWithTildeInPath }
 
     private init() {
-        let defaultRoot = FileManager.default.homeDirectoryForCurrentUser
+        let defaultRoot = Demo.root ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Projects").path
         // v2: default root is ~/Projects (replaces the stored value once).
-        if defaults.integer(forKey: "rootVersion") < 2 {
+        if !Demo.on, defaults.integer(forKey: "rootVersion") < 2 {
             defaults.set(defaultRoot, forKey: "root"); defaults.set(2, forKey: "rootVersion")
         }
         root = defaults.string(forKey: "root") ?? defaultRoot
         checked = Set(defaults.stringArray(forKey: "checked") ?? [])
         refresh()
-        if defaults.stringArray(forKey: "checked") == nil {
+        if !Demo.on, defaults.stringArray(forKey: "checked") == nil {
             // First-run default: the 6 most recently modified projects in pilots (last 7 days).
             let pilots = (root as NSString).appendingPathComponent("pilots")
             checked = Set(Self.recent(in: pilots, limit: 6, days: 7))
@@ -340,7 +375,7 @@ struct RowView: View {
                     .help("Approve Claude Code trusting this folder (answers y)")
             }
             if let url = runner.sessionURL {
-                Button("Open") { NSWorkspace.shared.open(url) }.controlSize(.small)
+                Button("Open") { if !Demo.on { NSWorkspace.shared.open(url) } }.controlSize(.small)
             }
             if manager.checked.contains(folder) {
                 Button { runner.restart() } label: { Image(systemName: "arrow.clockwise") }
@@ -415,7 +450,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: "folder")
-                Text(manager.root).font(.system(size: 12)).lineLimit(1).truncationMode(.head)
+                Text(manager.displayRoot).font(.system(size: 12)).lineLimit(1).truncationMode(.head)
                 Spacer()
                 Button("Change…") { manager.chooseRoot() }
                 Button { manager.refresh() } label: { Image(systemName: "arrow.clockwise") }
@@ -436,11 +471,13 @@ struct ContentView: View {
             .background(Color(nsColor: .controlBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: 6))
             HStack {
-                Text("\(manager.checked.count) folders running").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("\(manager.checked.count) folder\(manager.checked.count == 1 ? "" : "s") running").font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer()
                 Toggle("Launch at login", isOn: $loginItem)
                     .toggleStyle(.checkbox).font(.system(size: 11))
                     .onChange(of: loginItem) { _, on in
+                        guard !Demo.on else { return }
+                        UserDefaults.standard.set(on, forKey: "launchAtLogin")
                         do { on ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister() }
                         catch { loginItem = SMAppService.mainApp.status == .enabled }
                     }
@@ -452,7 +489,13 @@ struct ContentView: View {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationDidFinishLaunching(_ n: Notification) { Manager.shared.startAll() }
+    func applicationDidFinishLaunching(_ n: Notification) {
+        // Re-register the login item if the app was moved/renamed since it was turned on.
+        if !Demo.on, UserDefaults.standard.bool(forKey: "launchAtLogin"), SMAppService.mainApp.status != .enabled {
+            try? SMAppService.mainApp.register()
+        }
+        Manager.shared.startAll()
+    }
     func applicationWillTerminate(_ n: Notification) { Manager.shared.shutdown() }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { false }
 }
@@ -463,7 +506,7 @@ struct RCLauncherApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        Window("RC Launcher", id: "main") { ContentView() }
+        Window("Claude Remote Control Launcher", id: "main") { ContentView() }
             .defaultSize(width: 560, height: 520)
         MenuBarExtra("RC", systemImage: "antenna.radiowaves.left.and.right") {
             Button("Open Window") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
