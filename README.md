@@ -2,7 +2,15 @@
 
 **Keep `claude remote-control` running in all your projects, with no terminal tab per project.**
 
-[Claude Code Remote Control](https://code.claude.com/docs/en/remote-control) lets you drive Claude Code sessions on your Mac from claude.ai/code or the Claude mobile app. The catch is that you need a `claude rc` process running in *each* project folder. With 8 projects that's 8 terminal tabs, and you have to restart them after every reboot.
+**[⬇ Download the latest release](https://github.com/gssisaac/claude-remote-control-launcher/releases/latest)** · macOS 14+ · Apple silicon & Intel · free, MIT
+
+## The goal: every project folder ready on claude.ai
+
+This is what you get. Every project on your Mac shows up in the claude.ai/code (or Claude app) folder picker as **running**, ready to take a task from your phone or browser:
+
+![All project folders running on claude.ai](docs/claude-folders.png)
+
+[Claude Code Remote Control](https://code.claude.com/docs/en/remote-control) makes that possible, but a folder appears only while a `claude rc` process is running in it. With 8 projects that's 8 terminal tabs, and you have to restart them after every reboot.
 
 This small native macOS app does it for you. Check the folders you want and it keeps a `claude rc` running in each one, in the background. It starts them again when you log in.
 
@@ -20,7 +28,7 @@ This small native macOS app does it for you. Check the folders you want and it k
   - ⚪ off
 - **Safe first run.** For a folder you haven't trusted yet, Claude Code asks *"Trust this folder?"*. The app never answers that for you. It shows a **Trust & Start** button, and the folder starts only when you click it.
 - **Per-folder buttons.** **Open** the session in claude.ai, **restart** it, or view its **log** (`~/Library/Logs/RCLauncher/<folder>.log`).
-- **Launch at login**, plus a menu-bar icon (📡) so the window can stay closed.
+- **Launch at login** (on by default) and a menu-bar icon (📡): closing the window keeps everything running; quit from the menu-bar icon.
 - **Clean quit.** Quitting the app stops every `claude rc` it started.
 - **Tiny.** One Swift file, no dependencies, universal binary (Apple silicon + Intel).
 
@@ -34,7 +42,15 @@ This small native macOS app does it for you. Check the folders you want and it k
 
 ## Install
 
-### Option A: build from source (recommended, takes 30 seconds)
+### Option A: download the app (quickest)
+
+Download `ClaudeRemoteControlLauncher-*.zip` from the **[latest release](https://github.com/gssisaac/claude-remote-control-launcher/releases/latest)**, unzip it and move the app to `/Applications`. The app is ad-hoc signed, not notarized, so macOS will block the first launch. Clear the quarantine flag once:
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Claude Remote Control Launcher.app"
+```
+
+### Option B: build from source (takes 30 seconds)
 
 ```bash
 git clone https://github.com/gssisaac/claude-remote-control-launcher.git
@@ -44,20 +60,12 @@ cd claude-remote-control-launcher
 
 `build.sh` compiles the app, installs it to `/Applications/Claude Remote Control Launcher.app` and launches it. Run `./build.sh --no-install` to only build into `build/`.
 
-### Option B: download the app
-
-Grab the zip from [Releases](https://github.com/gssisaac/claude-remote-control-launcher/releases) and move the app to `/Applications`. The app is ad-hoc signed, not notarized, so macOS will block the first launch. Clear the quarantine flag once:
-
-```bash
-xattr -dr com.apple.quarantine "/Applications/Claude Remote Control Launcher.app"
-```
-
 ## How to use
 
 1. **Open the app.** It lists the folders inside `~/Projects`. Click **Change…** to use another root.
 2. **Expand and check** the project folders you want reachable from your phone or browser.
 3. **Watch the dots.** Green means it's live. A red dot with **Trust & Start** means Claude Code wants you to trust the folder the first time. Click it once and it's remembered.
-4. **Open claude.ai/code or the Claude app.** Each checked folder now appears in the session's folder picker on your Mac, ready to take a task.
+4. **Open claude.ai/code or the Claude app.** Each checked folder now appears in the folder picker as running on your Mac (like the screenshot at the top), ready to take a task.
 5. **Launch at login** is on by default, so just close the window and forget about it. The 📡 menu-bar icon brings it back.
 
 Unchecking a folder stops its `claude rc`. Checking it again starts a fresh one.
