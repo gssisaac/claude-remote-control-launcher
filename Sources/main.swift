@@ -491,8 +491,11 @@ struct ContentView: View {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         // Re-register the login item if the app was moved/renamed since it was turned on.
-        if !Demo.on, UserDefaults.standard.bool(forKey: "launchAtLogin"), SMAppService.mainApp.status != .enabled {
+        // Launch at login is on by default; the window's checkbox turns it off.
+        let wantLogin = UserDefaults.standard.object(forKey: "launchAtLogin") as? Bool ?? true
+        if !Demo.on, wantLogin, SMAppService.mainApp.status != .enabled {
             try? SMAppService.mainApp.register()
+            UserDefaults.standard.set(true, forKey: "launchAtLogin")
         }
         Manager.shared.startAll()
     }

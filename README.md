@@ -58,7 +58,7 @@ xattr -dr com.apple.quarantine "/Applications/Claude Remote Control Launcher.app
 2. **Expand and check** the project folders you want reachable from your phone or browser.
 3. **Watch the dots.** Green means it's live. A red dot with **Trust & Start** means Claude Code wants you to trust the folder the first time. Click it once and it's remembered.
 4. **Open claude.ai/code or the Claude app.** Each checked folder now appears in the session's folder picker on your Mac, ready to take a task.
-5. Optionally tick **Launch at login**, close the window and forget about it. The 📡 menu-bar icon brings it back.
+5. **Launch at login** is on by default, so just close the window and forget about it. The 📡 menu-bar icon brings it back.
 
 Unchecking a folder stops its `claude rc`. Checking it again starts a fresh one.
 
