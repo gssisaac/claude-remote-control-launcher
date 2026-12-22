@@ -28,7 +28,7 @@ This small native macOS app does it for you. Check the folders you want and it k
   - ⚪ off
 - **Safe first run.** For a folder you haven't trusted yet, Claude Code asks *"Trust this folder?"*. The app never answers that for you. It shows a **Trust & Start** button, and the folder starts only when you click it.
 - **Per-folder buttons.** **Open** the session in claude.ai, **restart** it, or view its **log** (`~/Library/Logs/RCLauncher/<folder>.log`).
-- **Auto mode by default.** New sessions start in Claude Code's [auto mode](https://code.claude.com/docs/en/permission-modes), so you get far fewer permission prompts on your phone. Switch to Accept edits, Plan or Manual with the **Permissions** menu; a folder picks up the change the next time it restarts.
+- **Permission mode per folder.** The default is **Allow all** (`bypassPermissions`): Claude runs commands and edits files without asking, and without a safety check. Pick Auto, Accept edits, Plan or Manual for one folder in its row, or change **Default permissions** at the bottom for all of them. A folder picks up the change when it restarts. See [permission modes](https://code.claude.com/docs/en/permission-modes).
 - **Launch at login** (on by default) and a menu-bar icon (📡): closing the window keeps everything running; quit from the menu-bar icon.
 - **Clean quit.** Quitting the app stops every `claude rc` it started.
 - **Tiny.** One Swift file, no dependencies, universal binary (Apple silicon + Intel).
@@ -76,7 +76,7 @@ Unchecking a folder stops its `claude rc`. Checking it again starts a fresh one.
 For each checked folder the app runs
 
 ```
-/usr/bin/script -q /dev/null /bin/zsh -lc 'exec claude rc --spawn=same-dir --permission-mode auto'
+/usr/bin/script -q /dev/null /bin/zsh -lc 'exec claude rc --spawn=same-dir --permission-mode bypassPermissions'
 ```
 
 in that folder.
@@ -84,7 +84,7 @@ in that folder.
 - `script` gives `claude` a real pseudo-terminal, so its interactive UI works exactly as it does in Terminal.
 - The login shell provides your normal `PATH`.
 - `--spawn=same-dir` (Claude Code's own default) skips the one-time spawn-mode question.
-- `--permission-mode` is the mode chosen in the **Permissions** menu.
+- `--permission-mode` is the folder's own mode, or **Default permissions** if it has none.
 
 Output goes to the per-folder log. The app reads it to find the session link and to spot the trust prompt.
 
@@ -99,7 +99,7 @@ defaults delete com.strum.rclauncher
 ## FAQ
 
 **Does this give Claude more access than running `claude rc` myself?**
-It runs the same command, but starts new sessions in auto mode, where a classifier reviews actions instead of asking you each time. Choose **Manual** in the **Permissions** menu to be asked. Your allow, ask and deny rules still apply. The only answer it ever types for you is the trust prompt, and only after you click **Trust & Start**.
+By default, yes. New sessions start in `bypassPermissions` mode, so Claude acts on your Mac without asking first. Anthropic recommends that mode only for isolated containers and VMs. To be asked, set **Default permissions** to **Auto** or **Manual**. Your deny and ask rules still apply in every mode. The only answer it ever types for you is the trust prompt, and only after you click **Trust & Start**.
 
 **A folder stays yellow.**
 Click the log icon to see what `claude rc` is printing. Usually it's waiting on a prompt this app doesn't know yet, or `claude` isn't on your login-shell `PATH`. Issues and PRs are welcome.

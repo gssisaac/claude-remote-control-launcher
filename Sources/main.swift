@@ -55,16 +55,16 @@ enum ProcTools {
 // MARK: - Permission mode for new sessions
 
 enum PermissionMode: String, CaseIterable, Identifiable {
-    case auto, acceptEdits, plan, manual = "default"
+    case bypass = "bypassPermissions", auto, acceptEdits, plan, manual = "default"
 
     static let key = "permissionMode"
-    static var current: PermissionMode {
-        UserDefaults.standard.string(forKey: key).flatMap(PermissionMode.init) ?? .auto
-    }
+    /// Mode for folders without their own setting.
+    static let fallback = PermissionMode.bypass
 
     var id: String { rawValue }
     var label: String {
         switch self {
+        case .bypass: return "Allow all"
         case .auto: return "Auto"
         case .acceptEdits: return "Accept edits"
         case .plan: return "Plan"
@@ -83,6 +83,8 @@ final class Runner: ObservableObject {
     @Published private(set) var sessionURL: URL?
     @Published private(set) var lastLine: String = ""
     @Published private(set) var needsTrust = false
+    /// Permission mode the running process was started with.
+    @Published private(set) var activeMode: PermissionMode?
 
     private var process: Process?
     private var stdinPipe: Pipe?
@@ -171,10 +173,11 @@ final class Runner: ObservableObject {
 
     private func spawn() {
         guard wanted, process == nil else { return }
+        let mode = Manager.shared.mode(for: folder)
         let p = Process()
         // `script` gives claude a pty so its interactive UI works; a login shell provides PATH.
         p.executableURL = URL(fileURLWithPath: "/usr/bin/script")
-        p.arguments = ["-q", "/dev/null", "/bin/zsh", "-lc", "stty cols 200 rows 50; exec claude rc --spawn=same-dir --permission-mode \(PermissionMode.current.rawValue)"]
+        p.arguments = ["-q", "/dev/null", "/bin/zsh", "-lc", "stty cols 200 rows 50; exec claude rc --spawn=same-dir --permission-mode \(mode.rawValue)"]
         p.currentDirectoryURL = URL(fileURLWithPath: folder)
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
@@ -198,6 +201,7 @@ final class Runner: ObservableObject {
         do {
             try p.run()
             process = p
+            activeMode = mode
             state = .running
         } catch {
             appendLog("spawn failed: \(error)\n")
@@ -269,6 +273,11 @@ final class Manager: ObservableObject {
     @Published var root: String
     @Published private(set) var folders: [String] = []
     @Published private(set) var checked: Set<String>
+    @Published var defaultMode: PermissionMode {
+        didSet { defaults.set(defaultMode.rawValue, forKey: PermissionMode.key) }
+    }
+    /// Per-folder overrides (folder path -> mode); folders not listed use defaultMode.
+    @Published private(set) var folderModes: [String: PermissionMode]
     private(set) var runners: [String: Runner] = [:]
     private let defaults = Demo.on ? UserDefaults(suiteName: "rclauncher.demo")! : UserDefaults.standard
 
@@ -284,6 +293,9 @@ final class Manager: ObservableObject {
         }
         root = defaults.string(forKey: "root") ?? defaultRoot
         checked = Set(defaults.stringArray(forKey: "checked") ?? [])
+        defaultMode = defaults.string(forKey: PermissionMode.key).flatMap(PermissionMode.init) ?? .fallback
+        folderModes = (defaults.dictionary(forKey: "folderModes") as? [String: String] ?? [:])
+            .compactMapValues(PermissionMode.init)
         refresh()
         if !Demo.on, defaults.stringArray(forKey: "checked") == nil {
             // First-run default: the 6 most recently modified projects in pilots (last 7 days).
@@ -324,6 +336,14 @@ final class Manager: ObservableObject {
         objectWillChange.send()
         folders = Self.subfolders(of: root)
             .sorted { Self.mtime($0) > Self.mtime($1) }
+    }
+
+    func mode(for folder: String) -> PermissionMode { folderModes[folder] ?? defaultMode }
+
+    /// nil = follow the default.
+    func setMode(_ mode: PermissionMode?, for folder: String) {
+        folderModes[folder] = mode
+        defaults.set(folderModes.mapValues(\.rawValue), forKey: "folderModes")
     }
 
     func startAll() { checked.sorted().forEach { runner($0).start() } }
@@ -399,6 +419,18 @@ struct RowView: View {
                 Button("Open") { if !Demo.on { NSWorkspace.shared.open(url) } }.controlSize(.small)
             }
             if manager.checked.contains(folder) {
+                if let active = runner.activeMode, runner.state == .running, active != manager.mode(for: folder) {
+                    Button("Restart to apply") { runner.restart() }.controlSize(.small)
+                        .help("Running in \(active.label) mode. Restarting interrupts this folder's sessions.")
+                }
+                Picker("", selection: Binding(get: { manager.folderModes[folder] },
+                                              set: { manager.setMode($0, for: folder) })) {
+                    Text("Default (\(manager.defaultMode.label))").tag(PermissionMode?.none)
+                    Divider()
+                    ForEach(PermissionMode.allCases) { Text($0.label).tag(PermissionMode?.some($0)) }
+                }
+                .labelsHidden().controlSize(.small).fixedSize()
+                .help("Permission mode for new sessions in this folder")
                 Button { runner.restart() } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).help("Restart")
                 Button { NSWorkspace.shared.open(runner.logPath) } label: { Image(systemName: "doc.text") }
@@ -465,7 +497,6 @@ struct TreeRow: View {
 
 struct ContentView: View {
     @ObservedObject var manager = Manager.shared
-    @AppStorage(PermissionMode.key) private var mode: PermissionMode = .auto
     @State private var loginItem = SMAppService.mainApp.status == .enabled
 
     var body: some View {
@@ -495,11 +526,11 @@ struct ContentView: View {
             HStack {
                 Text("\(manager.checked.count) folder\(manager.checked.count == 1 ? "" : "s") running").font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer()
-                Picker("Permissions", selection: $mode) {
+                Picker("Default permissions", selection: $manager.defaultMode) {
                     ForEach(PermissionMode.allCases) { Text($0.label).tag($0) }
                 }
                 .font(.system(size: 11)).controlSize(.small).fixedSize()
-                .help("Permission mode for new sessions. Applies to a folder the next time it restarts.")
+                .help("Permission mode for folders set to Default. Applies to a folder the next time it restarts.")
                 Toggle("Launch at login", isOn: $loginItem)
                     .toggleStyle(.checkbox).font(.system(size: 11))
                     .onChange(of: loginItem) { _, on in
@@ -511,7 +542,7 @@ struct ContentView: View {
             }
         }
         .padding(12)
-        .frame(minWidth: 520, minHeight: 420)
+        .frame(minWidth: 640, minHeight: 420)
     }
 }
 
@@ -537,7 +568,7 @@ struct RCLauncherApp: App {
 
     var body: some Scene {
         Window("Claude Remote Control Launcher", id: "main") { ContentView() }
-            .defaultSize(width: 560, height: 520)
+            .defaultSize(width: 720, height: 560)
         MenuBarExtra("RC", systemImage: "antenna.radiowaves.left.and.right") {
             Button("Open Window") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
             Divider()
