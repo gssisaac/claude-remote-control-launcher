@@ -52,6 +52,27 @@ enum ProcTools {
     }
 }
 
+// MARK: - Permission mode for new sessions
+
+enum PermissionMode: String, CaseIterable, Identifiable {
+    case auto, acceptEdits, plan, manual = "default"
+
+    static let key = "permissionMode"
+    static var current: PermissionMode {
+        UserDefaults.standard.string(forKey: key).flatMap(PermissionMode.init) ?? .auto
+    }
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .acceptEdits: return "Accept edits"
+        case .plan: return "Plan"
+        case .manual: return "Manual"
+        }
+    }
+}
+
 // MARK: - Runner (one claude rc per project)
 
 final class Runner: ObservableObject {
@@ -153,7 +174,7 @@ final class Runner: ObservableObject {
         let p = Process()
         // `script` gives claude a pty so its interactive UI works; a login shell provides PATH.
         p.executableURL = URL(fileURLWithPath: "/usr/bin/script")
-        p.arguments = ["-q", "/dev/null", "/bin/zsh", "-lc", "stty cols 200 rows 50; exec claude rc --spawn=same-dir"]
+        p.arguments = ["-q", "/dev/null", "/bin/zsh", "-lc", "stty cols 200 rows 50; exec claude rc --spawn=same-dir --permission-mode \(PermissionMode.current.rawValue)"]
         p.currentDirectoryURL = URL(fileURLWithPath: folder)
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
@@ -444,6 +465,7 @@ struct TreeRow: View {
 
 struct ContentView: View {
     @ObservedObject var manager = Manager.shared
+    @AppStorage(PermissionMode.key) private var mode: PermissionMode = .auto
     @State private var loginItem = SMAppService.mainApp.status == .enabled
 
     var body: some View {
@@ -473,6 +495,11 @@ struct ContentView: View {
             HStack {
                 Text("\(manager.checked.count) folder\(manager.checked.count == 1 ? "" : "s") running").font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer()
+                Picker("Permissions", selection: $mode) {
+                    ForEach(PermissionMode.allCases) { Text($0.label).tag($0) }
+                }
+                .font(.system(size: 11)).controlSize(.small).fixedSize()
+                .help("Permission mode for new sessions. Applies to a folder the next time it restarts.")
                 Toggle("Launch at login", isOn: $loginItem)
                     .toggleStyle(.checkbox).font(.system(size: 11))
                     .onChange(of: loginItem) { _, on in
