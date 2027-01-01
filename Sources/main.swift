@@ -73,6 +73,34 @@ enum PermissionMode: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - Folder trust prompt
+
+/// The "Trust this folder?" question `claude rc` is waiting on, if any.
+enum TrustPrompt: Equatable {
+    /// Older Claude Code: "Trust this folder? [y/N]".
+    case yesNo
+    /// Claude Code 2.1.358: "No, cancel" / "Yes, I trust this folder" menu, with "No" preselected.
+    case menu(onYes: Bool)
+
+    /// Reads terminal output with ANSI codes removed. Words may be glued together (gaps are cursor moves), so spaces are ignored.
+    init?(_ output: String) {
+        let text = output.filter { !$0.isWhitespace }
+        guard let question = text.range(of: "Trustthisfolder?", options: [.backwards, .caseInsensitive]) else {
+            if text.suffix(250).contains("[y/N]") { self = .yesNo; return }
+            return nil
+        }
+        let answer = text[question.upperBound...]
+        if answer.contains("Yes,Itrustthisfolder"), answer.contains("entertoconfirm") {
+            let cursor = answer.range(of: "❯", options: .backwards)
+            self = .menu(onYes: cursor.map { answer[$0.upperBound...].hasPrefix("Yes,Itrustthisfolder") } ?? false)
+        } else if answer.hasPrefix("[y/N]"), answer.count < 10 {
+            self = .yesNo
+        } else {
+            return nil
+        }
+    }
+}
+
 // MARK: - Runner (one claude rc per project)
 
 final class Runner: ObservableObject {
@@ -91,6 +119,8 @@ final class Runner: ObservableObject {
     private var wanted = false
     private var failures = 0
     private var buffer = ""
+    /// The user clicked Trust & Start; the "Yes" answer is being picked in the prompt.
+    private var approving = false
     private let logURL: URL
 
     init(folder: String) {
@@ -123,6 +153,7 @@ final class Runner: ObservableObject {
         process = nil
         state = .stopped
         sessionURL = nil
+        clearPrompt()
         DispatchQueue.global().async { [folder] in
             if let p, p.isRunning { ProcTools.kill([p.processIdentifier]) }
             ProcTools.kill(ProcTools.rcPids(in: folder))
@@ -138,16 +169,34 @@ final class Runner: ObservableObject {
         process = nil
     }
 
-    /// User-approved answer to the folder trust prompt ([y/N]).
+    /// User-approved answer to the folder trust prompt. Called only from the Trust & Start button.
     func approveTrust() {
         if Demo.on {
             needsTrust = false; lastLine = "Connecting to claude.ai…"
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.demoConnect() }
             return
         }
-        stdinPipe?.fileHandleForWriting.write("y\r".data(using: .utf8)!)
+        guard needsTrust, !approving, let prompt = TrustPrompt(buffer) else { return }
         needsTrust = false
+        switch prompt {
+        case .yesNo: send("y\r")
+        case .menu(onYes: true): send("\r")
+        case .menu(onYes: false):
+            // "No, cancel" is preselected: move down, then consume() confirms once the cursor is on Yes.
+            approving = true
+            send("\u{1B}[B")
+            let asked = process
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, self.approving, self.process === asked else { return }
+                self.approving = false
+                self.needsTrust = TrustPrompt(self.buffer) != nil
+            }
+        }
     }
+
+    private func send(_ keys: String) { stdinPipe?.fileHandleForWriting.write(Data(keys.utf8)) }
+
+    private func clearPrompt() { buffer = ""; needsTrust = false; approving = false }
 
     private func demoStart() {
         state = .starting
@@ -183,10 +232,11 @@ final class Runner: ObservableObject {
         env["TERM"] = "xterm-256color"
         p.environment = env
         let input = Pipe(), output = Pipe()
-        p.standardInput = input   // kept open, never written (avoids EOF)
+        p.standardInput = input   // kept open (avoids EOF); written only to answer the trust prompt
         p.standardOutput = output
         p.standardError = output
         stdinPipe = input
+        clearPrompt()
 
         appendLog("\n===== start \(Date()) =====\n")
         output.fileHandleForReading.readabilityHandler = { [weak self] h in
@@ -213,6 +263,7 @@ final class Runner: ObservableObject {
         guard proc === process else { return }
         process = nil
         sessionURL = nil
+        clearPrompt()
         appendLog("\n===== exited status \(proc.terminationStatus) \(Date()) =====\n")
         if wanted { scheduleRestart() } else { state = .stopped }
     }
@@ -235,8 +286,10 @@ final class Runner: ObservableObject {
             if sessionURL != url { failures = 0 }
             sessionURL = url
         }
-        needsTrust = buffer.suffix(300).contains("[y/N]") && Self.lastURL(in: String(buffer.suffix(300))) == nil
-        if let line = clean.split(whereSeparator: \.isNewline)
+        let prompt = sessionURL == nil ? TrustPrompt(buffer) : nil
+        if approving, prompt == .menu(onYes: true) { approving = false; send("\r"); return }
+        needsTrust = prompt != nil && !approving
+        if let line = Self.stripANSI(Self.spaced(text)).split(whereSeparator: \.isNewline)
             .map({ $0.trimmingCharacters(in: .whitespaces) })
             .last(where: { !$0.isEmpty }) {
             lastLine = String(line.prefix(120))
@@ -250,6 +303,11 @@ final class Runner: ObservableObject {
         } else {
             try? data.write(to: logURL)
         }
+    }
+
+    /// Claude Code draws gaps between words as cursor moves; turn those into spaces so status text is readable.
+    static func spaced(_ s: String) -> String {
+        s.replacingOccurrences(of: "\u{1B}\\[[0-9]*[GC]", with: " ", options: .regularExpression)
     }
 
     static func stripANSI(_ s: String) -> String {
@@ -413,7 +471,7 @@ struct RowView: View {
             Spacer()
             if runner.needsTrust {
                 Button("Trust & Start") { runner.approveTrust() }.controlSize(.small)
-                    .help("Approve Claude Code trusting this folder (answers y)")
+                    .help("Approve Claude Code trusting this folder (answers Yes to its prompt)")
             }
             if let url = runner.sessionURL {
                 Button("Open") { if !Demo.on { NSWorkspace.shared.open(url) } }.controlSize(.small)

@@ -102,7 +102,7 @@ defaults delete com.strum.rclauncher
 By default, yes. New sessions start in `bypassPermissions` mode, so Claude acts on your Mac without asking first. Anthropic recommends that mode only for isolated containers and VMs. To be asked, set **Default permissions** to **Auto** or **Manual**. Your deny and ask rules still apply in every mode. The only answer it ever types for you is the trust prompt, and only after you click **Trust & Start**.
 
 **A folder stays yellow.**
-Click the log icon to see what `claude rc` is printing. Usually it's waiting on a prompt this app doesn't know yet, or `claude` isn't on your login-shell `PATH`. Issues and PRs are welcome.
+Click the log icon to see what `claude rc` is printing. If it's stuck on "enter to confirm" in a new folder, update to 1.3.1 or later: older versions don't recognize Claude Code's newer trust menu. Otherwise it's usually waiting on a prompt this app doesn't know yet, or `claude` isn't on your login-shell `PATH`. Issues and PRs are welcome.
 
 **Can I use worktree mode?**
 Not yet. The app passes `--spawn=same-dir`. It's a one-line change in `Sources/main.swift` if you want worktrees.
