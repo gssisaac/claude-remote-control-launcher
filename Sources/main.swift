@@ -121,18 +121,27 @@ final class Runner: ObservableObject {
     private var buffer = ""
     /// The user clicked Trust & Start; the "Yes" answer is being picked in the prompt.
     private var approving = false
-    private let logURL: URL
+    /// Latest terminal output, in memory only: nothing is logged to disk.
+    private var recent = ""
 
     init(folder: String) {
         self.folder = folder
-        let logs = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/RCLauncher", isDirectory: true)
-        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-        logURL = logs.appendingPathComponent((folder as NSString).lastPathComponent + ".log")
+        // Versions before 1.3.1 kept an ever-growing log file per folder; remove it.
+        if !Demo.on {
+            try? FileManager.default.removeItem(at: FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Logs/RCLauncher/\(name).log"))
+        }
     }
 
     var name: String { (folder as NSString).lastPathComponent }
-    var logPath: URL { logURL }
+
+    /// Writes the recent output to one temporary file (overwritten each time) and opens it.
+    func showOutput() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("rclauncher-output.txt")
+        let text = Self.stripANSI(Self.spaced(recent))
+        guard (try? Data(text.utf8).write(to: url)) != nil else { return }
+        NSWorkspace.shared.open(url)
+    }
 
     func start() {
         wanted = true
@@ -238,7 +247,7 @@ final class Runner: ObservableObject {
         stdinPipe = input
         clearPrompt()
 
-        appendLog("\n===== start \(Date()) =====\n")
+        remember("\n===== start \(Date()) =====\n")
         output.fileHandleForReading.readabilityHandler = { [weak self] h in
             let data = h.availableData
             guard !data.isEmpty else { h.readabilityHandler = nil; return }
@@ -254,7 +263,7 @@ final class Runner: ObservableObject {
             activeMode = mode
             state = .running
         } catch {
-            appendLog("spawn failed: \(error)\n")
+            remember("spawn failed: \(error)\n")
             scheduleRestart()
         }
     }
@@ -264,7 +273,7 @@ final class Runner: ObservableObject {
         process = nil
         sessionURL = nil
         clearPrompt()
-        appendLog("\n===== exited status \(proc.terminationStatus) \(Date()) =====\n")
+        remember("\n===== exited status \(proc.terminationStatus) \(Date()) =====\n")
         if wanted { scheduleRestart() } else { state = .stopped }
     }
 
@@ -279,7 +288,7 @@ final class Runner: ObservableObject {
     }
 
     private func consume(_ text: String) {
-        appendLog(text)
+        remember(text)
         let clean = Self.stripANSI(text)
         buffer = String((buffer + clean).suffix(20_000))
         if let url = Self.lastURL(in: buffer) {
@@ -296,14 +305,7 @@ final class Runner: ObservableObject {
         }
     }
 
-    private func appendLog(_ s: String) {
-        guard let data = s.data(using: .utf8) else { return }
-        if let h = try? FileHandle(forWritingTo: logURL) {
-            h.seekToEndOfFile(); h.write(data); try? h.close()
-        } else {
-            try? data.write(to: logURL)
-        }
-    }
+    private func remember(_ s: String) { recent = String((recent + s).suffix(20_000)) }
 
     /// Claude Code draws gaps between words as cursor moves; turn those into spaces so status text is readable.
     static func spaced(_ s: String) -> String {
@@ -491,8 +493,8 @@ struct RowView: View {
                 .help("Permission mode for new sessions in this folder")
                 Button { runner.restart() } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).help("Restart")
-                Button { NSWorkspace.shared.open(runner.logPath) } label: { Image(systemName: "doc.text") }
-                    .buttonStyle(.borderless).help("Log")
+                Button { runner.showOutput() } label: { Image(systemName: "doc.text") }
+                    .buttonStyle(.borderless).help("Recent output")
             }
         }
         .padding(.vertical, 2)
